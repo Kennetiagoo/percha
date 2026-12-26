@@ -7,7 +7,8 @@ import { openItem } from './item.js';
 import { placeSheet } from './home.js';
 
 const st = { tab: 'datos', space: '' };
-export function more(render) {
+export function more(render, sub) {
+  if (sub === 'ajustes') { st.tab = 'ajustes'; history.replaceState(null, '', '#mas'); }
   return [h('header', { class: 'top' }, h('h1', {}, 'Más')), chips({ datos: 'Estadísticas', ajustes: 'Ajustes' }, st.tab, (k) => { st.tab = k; render(); }), st.tab === 'datos' ? data() : settings(render)];
 }
 const bars = (rows, label, color) => { const max = rows[0]?.[1] || 1; return h('div', { class: 'bars' }, rows.map(([k, n]) => h('div', { class: 'bar' }, h('span', {}, label(k)), h('i', {}, h('b', { css: `width:${(n / max) * 100}%;${color ? `background:${color(k)}` : ''}` })), h('em', {}, n)))); };
@@ -32,10 +33,10 @@ function settings(render) {
       st.blob && btn(`Guardar archivo (${(st.blob.size / 1048576).toFixed(1)} MB)`, async () => { if (await share(st.blob, `percha-${iso()}.json`, 'Copia de Percha')) { st.blob = null; await setKv('lastBackup', Date.now()); toast('Copia guardada'); } }, 'primary', 'share'),
       h('p', { class: 'muted' }, S.kv.lastBackup ? `Última: ${new Date(S.kv.lastBackup).toLocaleDateString('es')}. ${st.space}` : st.space)),
     h('section', { class: 'panel' }, h('h3', {}, 'Clima'), h('p', {}, S.kv.place ? S.kv.place.name : 'Sin ciudad'), btn(S.kv.place ? 'Cambiar ciudad' : 'Poner ciudad', () => placeSheet())),
-    h('section', { class: 'panel' }, h('h3', {}, 'Claude'), h('p', {}, 'Rellena las fichas desde la foto y propone looks por escrito. Se paga por uso con tu cuenta de la API, aparte de claude.ai.'),
-      key('keyClaude', 'Clave de la API de Claude', 'sk-ant-…'), S.kv.keyClaude && [field('Modelo', h('select', { onchange: (e) => setKv('model', e.target.value) }, Object.entries(MODELS).map(([k, v]) => h('option', { value: k, selected: (S.kv.model || 'claude-opus-5-6') === k }, v)))),
-        h('label', { class: 'switch' }, h('span', {}, 'Etiquetar al añadir varias fotos'), h('input', { type: 'checkbox', checked: S.kv.autoTag !== false, onchange: (e) => setKv('autoTag', e.target.checked) }))], h('a', { href: 'https://platform.claude.com/settings/keys', target: '_blank', rel: 'noopener noreferrer' }, 'Crear una clave de Claude')),
-    h('section', { class: 'panel' }, h('h3', {}, 'fal.ai'), h('p', {}, 'Probador con IA (FASHN, unos US$0.075 por prenda) y recorte HD. También se paga por uso.'), key('keyFal', 'Clave de fal.ai', 'xxxx:xxxx'), h('a', { href: 'https://fal.ai/dashboard/keys', target: '_blank', rel: 'noopener noreferrer' }, 'Crear una clave de fal.ai')),
+    h('section', { class: 'panel' }, h('h3', {}, 'Claude'), h('p', {}, 'Mira cada foto, rellena la ficha, revisa que el render sea fiel y propone looks. No genera imágenes: de eso se encarga fal.ai. Se paga por uso con tu cuenta de la API, aparte de claude.ai.'),
+      key('keyClaude', 'Clave de la API de Claude', 'sk-ant-…'), S.kv.keyClaude && [field('Modelo', h('select', { onchange: (e) => setKv('model', e.target.value) }, Object.entries(MODELS).map(([k, v]) => h('option', { value: k, selected: (S.kv.model || 'claude-opus-5-6') === k }, v)))), ], h('a', { href: 'https://platform.claude.com/settings/keys', target: '_blank', rel: 'noopener noreferrer' }, 'Crear una clave de Claude')),
+    h('section', { class: 'panel' }, h('h3', {}, 'fal.ai'), h('p', {}, 'Aísla la prenda y crea su render (Nano Banana 3), y hace el probador (FASHN, unos US$0.075 por prenda). También se paga por uso.'), key('keyFal', 'Clave de fal.ai', 'xxxx:xxxx'), S.kv.renders && h('p', { class: 'muted' }, `Renders creados aquí: ${S.kv.renders.n}, unos US$${S.kv.renders.usd.toFixed(2)} a precio de lista.`), h('a', { href: 'https://fal.ai/dashboard/keys', target: '_blank', rel: 'noopener noreferrer' }, 'Crear una clave de fal.ai')),
+    (S.kv.keyFal || S.kv.keyClaude) && h('label', { class: 'switch panel' }, h('span', {}, 'Procesar con IA al añadir fotos'), h('input', { type: 'checkbox', checked: S.kv.autoTag !== false, onchange: (e) => setKv('autoTag', e.target.checked) })),
     h('p', { class: 'muted' }, 'Pon un límite de gasto en ambas cuentas. Las claves se guardan sin cifrar en este dispositivo y no se incluyen en las copias.'),
     h('section', { class: 'panel' }, h('h3', {}, 'Preferencias'), h('h4', {}, 'Tema'), chips({ auto: 'Automático', light: 'Claro', dark: 'Oscuro' }, S.kv.theme || 'auto', (k) => setKv('theme', k)), field('Símbolo de moneda', h('input', { type: 'text', maxLength: 4, value: S.kv.currency || '$', onchange: (e) => setKv('currency', e.target.value.trim() || '$') })),
       S.kv.feedback && Object.keys(S.kv.feedback).length > 0 && btn('Olvidar mis gustos aprendidos', async () => { await setKv('feedback', {}); toast('Listo'); }, 'ghost')),

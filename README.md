@@ -29,8 +29,10 @@ Todo lo demás funciona sin claves. Se añaden en **Más → Ajustes**:
 
 | Servicio | Para qué | Costo |
 |---|---|---|
-| Claude API | Rellenar fichas desde la foto y estilista | Por uso |
-| fal.ai | Probador (FASHN v1.6) y recorte HD | Unos US$0.075 por prenda probada |
+| Claude API | Rellena la ficha desde la foto, revisa que el render sea fiel y hace de estilista | Por uso |
+| fal.ai | Aísla la prenda y crea su render (Nano Banana 3), y probador (FASHN v1.6) | Por uso; probador, unos US$0.075 por prenda |
+
+Con las dos claves, al añadir una foto: Claude describe la prenda, fal.ai genera el render con fondo transparente y Claude lo compara con la foto. Si no es fiel se repite una vez, y si sigue sin serlo se usa el recorte. La foto original siempre se conserva.
 
 Las claves se guardan sin cifrar en el dispositivo y van directas a cada servicio. Ponles un límite de gasto. No las escribas nunca en el código.
 

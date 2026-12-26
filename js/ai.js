@@ -1,7 +1,7 @@
 // Servicios opcionales de IA. Las claves viven solo en este dispositivo.
-import { S, dataUrlToBlob } from './store.js';
+import { S, setKv, dataUrlToBlob } from './store.js';
 import { CATS, COLORS, OCCASIONS, PATTERNS, SEASONS } from './logic.js';
-import { jpeg } from './image.js';
+import { jpeg, resize, hasAlpha, cutout, trim, toBlob, colorsOf } from './image.js';
 
 export const MODELS = { 'claude-opus-5-6': 'Opus 5.6 (mejor criterio)', 'claude-sonnet-5-6': 'Sonnet 5.6 (la mitad de precio)', 'claude-haiku-5-5': 'Haiku 5.5 (el más barato)' };
 export const hasClaude = () => !!S.kv.keyClaude;
@@ -34,15 +34,16 @@ const en = (a) => ({ type: 'string', enum: a });
 const arr = (items) => ({ type: 'array', items });
 const lvl = { type: 'integer', enum: [1, 2, 3, 4, 5] };
 
+const imageBlock = async (blob) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: (await b64(await jpeg(blob, 900))).split(',')[1] } });
 export async function tagItem(item) {
-  const data = (await b64(await jpeg(item.img, 700))).split(',')[1];
   const t = await claude([
-    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
+    await imageBlock(item.orig || item.img),
     { type: 'text', text: 'Describe la prenda principal de la foto para un armario digital.' },
   ], obj({
     name: { type: 'string', description: 'Nombre corto en español, 2 a 4 palabras, p. ej. "Camisa lino celeste"' },
     cat: en(Object.keys(CATS)), colors: { ...arr(en(Object.keys(COLORS))), description: 'De 1 a 3, el dominante primero' }, pattern: en(PATTERNS),
     warmth: { ...lvl, description: '1 muy fresca, 5 muy abrigada' }, formality: { ...lvl, description: '1 deporte, 5 formal' },
+    look: { type: 'string', description: 'Descripción visual exacta en inglés para reproducirla: tipo, corte, largo, cuello, mangas, cierres, bolsillos, costuras, tejido, color, dibujo, textos y logos con su posición. Solo lo que se ve.' },
     seasons: arr(en(Object.keys(SEASONS))), occasions: arr(en(Object.keys(OCCASIONS))), rain: { type: 'boolean', description: 'Aguanta lluvia' },
   }), 'Clasificas ropa. Categorías: top = camiseta, camisa, blusa; mid = suéter, sudadera, cárdigan; outer = chaqueta, blazer, abrigo; bottom = pantalón, falda, short; dress = vestido o mono; shoes; bag; acc = cinturón, gorra, bufanda, joyas, gafas.');
   t.colors = [...new Set(t.colors)].slice(0, 3); if (!t.colors.length) delete t.colors;
@@ -58,6 +59,13 @@ export async function stylist(request, items, ctx) {
   }), 'Eres estilista personal: práctico, sincero y concreto. Cada look lleva arriba y abajo (o vestido), calzado si hay, y capas según el clima.');
   return { message: r.message, looks: r.looks.map((l) => ({ name: l.name, reasons: [l.why], itemIds: [...new Set(l.items.map((k) => ref.get(k)?.id).filter(Boolean))] })).filter((l) => l.itemIds.length > 1) };
 }
+
+// Claude compara el render con la foto: un modelo de imagen puede inventar detalles.
+const checkRender = async (orig, render) => claude([
+  { type: 'text', text: 'Foto original:' }, await imageBlock(orig), { type: 'text', text: 'Render:' }, await imageBlock(render),
+  { type: 'text', text: '¿El render muestra la misma prenda, completa y sola?' },
+], obj({ ok: { type: 'boolean' }, fix: { type: 'string', description: 'Si ok es false, qué corregir, en inglés y en una frase. Si es true, vacío.' } }),
+'Verificas renders de ropa para un armario digital. Rechaza solo por diferencias claras: otro color, dibujo, logo, texto, corte o largo; partes cortadas o inventadas; restos de persona, percha o fondo; más de una prenda. Ignora arrugas, luz, sombras y ángulo.');
 
 /* ---------- fal.ai ---------- */
 async function fal(model, input, onStatus, signal) {
@@ -87,6 +95,48 @@ const fetchImage = async (u) => { if (u.startsWith('data:')) return dataUrlToBlo
 export async function cutoutHD(orig) {
   const r = await fal('fal-ai/birefnet/v2', { image_url: await b64(orig), sync_mode: true, output_format: 'png' });
   return fetchImage(r.image.url);
+}
+const RENDER = 'google/nano-banana-3/edit';
+const renderPrompt = (look, fix) => `Create a professional e-commerce product image of the main garment or accessory in the photo.
+Show only that single item, complete and uncropped, front view, centered, laid out neatly and symmetrically as a ghost-mannequin or flat-lay catalog shot. For shoes, show the pair from the side at a slight angle.
+Remove any person, hanger, hand, furniture, other clothing and background. Complete parts hidden by folds in the simplest way consistent with what is visible.
+Keep it faithful: exact same color, fabric texture, pattern, logos, text, buttons, seams, cut and length. Do not add, restyle or improve anything. Smooth out wrinkles. Even, soft studio light, no cast shadow, transparent background.${look ? `\nThe item: ${look}` : ''}${fix ? `\nA previous attempt was wrong. Fix this: ${fix}` : ''}`;
+
+/* Foto → render de catálogo con fondo transparente. Claude revisa y se reintenta una vez. */
+export async function renderGarment(orig, look, onStep, signal) {
+  const photo = await b64(await jpeg(orig, 1400));
+  let fix = '';
+  for (let n = 0; n < 2; n++) {
+    onStep?.(n ? 'Corrigiendo el render' : 'Creando el render');
+    const r = await fal(RENDER, { prompt: renderPrompt(look, fix), image_urls: [photo], aspect_ratio: '1:1', resolution: '1K', background: 'transparent', output_format: 'png', num_images: 1, sync_mode: true }, null, signal);
+    if (!r.images?.[0]) throw new Error('El motor no devolvió ninguna imagen');
+    const u = S.kv.renders || { n: 0, usd: 0 }; await setKv('renders', { n: u.n + 1, usd: u.usd + (Number(r.usage?.cost) || 0) }, true);
+    let c = await resize(await fetchImage(r.images[0].url), 1000);
+    if (!hasAlpha(c)) { const k = cutout(c, 8); c = k.ok ? k.canvas : await resize(await cutoutHD(await toBlob(c)), 1000); }
+    const t = trim(c), img = await toBlob(t);
+    if (!hasClaude()) return { img, colors: colorsOf(t), ok: true, checked: false };
+    onStep?.('Claude revisa el resultado');
+    let v; try { v = await checkRender(orig, img); } catch { return { img, colors: colorsOf(t), ok: true, checked: false }; }
+    if (v.ok || n) return { img, colors: colorsOf(t), ok: v.ok, checked: true };
+    fix = v.fix;
+  }
+}
+
+/* Todo el proceso de una prenda. Devuelve los campos que cambian; nunca pierde la foto. */
+export async function autoGarment(it, onStep, signal) {
+  const out = {}, errors = [];
+  if (hasClaude()) { onStep?.('Claude mira la prenda'); try { const { look, ...t } = await tagItem(it); Object.assign(out, t, { look }); } catch (e) { errors.push(e); } }
+  if (hasFal()) {
+    try {
+      const r = await renderGarment(it.orig, out.look || it.look, onStep, signal);
+      Object.assign(out, { render: r.img, cutImg: it.cutImg || it.img, cutBox: it.cutBox || it.box });
+      if (r.ok) Object.assign(out, { img: r.img, box: null, kind: 'render' }); // si no es fiel, queda guardado pero no se usa
+      else out.doubt = true;
+      if (!out.colors) out.colors = r.colors;
+    } catch (e) { if (e.name === 'AbortError') throw e; errors.push(e); }
+  }
+  delete out.todo;
+  return { out, error: errors[0] };
 }
 const TRY = { top: 'tops', mid: 'tops', outer: 'tops', bottom: 'bottoms', dress: 'one-pieces' };
 const ORDER = ['dress', 'bottom', 'top', 'mid', 'outer'];

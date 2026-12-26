@@ -89,3 +89,5 @@ section{display:grid;gap:11px;min-width:0}section>*{min-width:0}
 .nope svg{transform:rotate(180deg)}
 .trio{display:grid;grid-template-columns:auto auto auto;gap:7px}.trio .btn{padding:9px 6px;font-size:15px;gap:5px}
 .day:has(img){background:var(--art);color:#13241d}
+@media (prefers-reduced-motion:no-preference){.working img{animation:pulse 1.6s ease-in-out infinite alternate}@keyframes pulse{to{opacity:.45}}}
+.switch.panel{display:flex}

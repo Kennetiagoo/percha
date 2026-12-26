@@ -1,8 +1,8 @@
-import { h, sheet, btn, iconBtn, chips, field, img, toast, confirmSheet, pickFiles, guard } from '../ui.js';
+import { h, sheet, btn, icon, iconBtn, chips, field, img, toast, confirmSheet, pickFiles, guard } from '../ui.js';
 import { S, put, putMany, uid, deleteItem, item } from '../store.js';
 import { CATS, COLORS, OCCASIONS, SEASONS, PATTERNS, STATUS, WARMTH, FORMALITY, wornIndex, needsWash, shoppingCheck, daysBetween, iso } from '../logic.js';
 import { process, cutout, trim, toBlob, load, canvas, colorsOf, resize } from '../image.js';
-import { hasClaude, hasFal, tagItem, cutoutHD } from '../ai.js';
+import { hasClaude, hasFal, cutoutHD, autoGarment } from '../ai.js';
 import { swatch, money, spinner, strip, logWear, fmt } from './shared.js';
 import { openEditor } from './editor.js';
 
@@ -25,12 +25,16 @@ export function addFlow(wish = false) {
     }
     if (!items.length) return;
     close();
-    if (items.length === 1) { editItem(items[0], true); return; }
+    const auto = canAuto() && S.kv.autoTag !== false;
+    if (auto) items.forEach((i) => { i.todo = true; }); // si se cierra la app, se puede retomar
+    if (items.length === 1) { if (auto) { await put('items', items[0]); await autoOne(items[0]); } else editItem(items[0], true); return; }
     await putMany('items', items);
-    if (hasClaude() && S.kv.autoTag !== false) await tagMany(items); else toast(`${items.length} prendas añadidas. Revísalas en el Armario`);
+    if (auto) await tagMany(items); else toast(`${items.length} prendas añadidas. Revísalas en el Armario`);
   };
   sheet(wish ? 'Añadir a deseos' : 'Añadir prendas', (close) => [
-    h('p', { class: 'muted' }, 'Extiende la prenda sobre un fondo liso que contraste. Puedes elegir muchas fotos de una vez.'),
+    h('p', { class: 'muted' }, hasFal() ? 'Haz la foto como quieras: la IA aísla la prenda y crea su render. Puedes elegir muchas a la vez.' : 'Extiende la prenda sobre un fondo liso que contraste. Puedes elegir muchas fotos de una vez.'),
+    !hasFal() && h('a', { class: 'notice', href: '#mas/ajustes', onclick: close }, h('span', {}, 'Activa el render automático con IA'), icon('next')),
+    hasFal() && S.kv.autoTag !== false && h('p', { class: 'muted' }, 'Cada foto se envía a fal.ai' + (hasClaude() ? ' y a Claude' : '') + ' y gasta saldo de tu cuenta. Si el render no es fiel, se repite una vez.'),
     h('div', { class: 'stack' },
       btn('Elegir fotos', async () => take(await pickFiles({ multiple: true }), close), 'primary'),
       btn('Usar la cámara', async () => take(await pickFiles({ capture: 'environment' }), close), '', 'camera'),
@@ -40,23 +44,52 @@ export function addFlow(wish = false) {
         for (const c of got) { const t = c.types.find((x) => x.startsWith('image/')); if (t) return take([await c.getType(t)], close); }
         throw new Error('No hay ninguna imagen copiada');
       })),
-    h('p', { class: 'note' }, h('b', {}, 'Recorte perfecto en iPhone: '), 'en Fotos, mantén pulsada la prenda, toca Copiar y vuelve aquí a Pegar imagen.'),
+    !hasFal() && h('p', { class: 'note' }, h('b', {}, 'Recorte perfecto en iPhone: '), 'en Fotos, mantén pulsada la prenda, toca Copiar y vuelve aquí a Pegar imagen.'),
   ]);
 }
+export const canAuto = () => hasClaude() || hasFal();
+const applyAuto = async (it, onStep, signal) => {
+  const { out, error } = await autoGarment(it, onStep, signal), cur = item(it.id);
+  if (signal?.aborted) throw new DOMException('Cancelado', 'AbortError');
+  if (!cur) return { error };
+  const next = { ...cur, ...out, ...(out.cat ? { washEvery: defaults(out.cat).washEvery } : {}) };
+  if (!error) delete next.todo;
+  await put('items', next);
+  return { error, next };
+};
+/* Una prenda: progreso y, al terminar, la ficha ya rellena. */
+export function autoOne(it) {
+  let step = 'Preparando la foto'; const ab = new AbortController(); let closed = false;
+  const s = sheet('Creando tu prenda', (close) => [
+    h('div', { class: 'preview big working' }, img(it.orig, 'Tu foto')), h('p', { class: 'center say', role: 'status' }, `${step}…`),
+    h('p', { class: 'muted center' }, 'Suele tardar menos de un minuto. No cierres la app.'), btn('Seguir sin IA', close)],
+  { onclose: () => { closed = true; ab.abort(); } });
+  return (async () => {
+    let r = {};
+    try { r = await Promise.race([applyAuto(it, (t) => { step = t; if (!closed) s.redraw(); }, ab.signal), new Promise((_, no) => ab.signal.addEventListener('abort', () => no(new DOMException('Cancelado', 'AbortError'))))]); } catch (e) { if (e.name !== 'AbortError') r = { error: e }; }
+    if (!closed) s.close();
+    const cur = item(it.id); if (!cur) return;
+    editItem(cur);
+    if (r.error) toast(r.error.message, true); else if (cur.doubt) toast('El render no salió fiel: dejé el recorte de tu foto', true);
+  })();
+}
 export async function tagMany(items) {
-  let done = 0, err; const q = [...items];
-  toast(`Etiquetando ${items.length} prendas…`);
-  await Promise.all([1, 2, 3].map(async () => {
-    while (q.length && !err) { const it = q.shift(); try { const t = await tagItem(it); const cur = item(it.id); if (cur) await put('items', { ...cur, ...t, washEvery: defaults(t.cat).washEvery }); toast(`Etiquetadas ${++done} de ${items.length}`); } catch (e) { err = e; } }
+  let done = 0, err, last; const q = [...items];
+  toast(`Procesando ${items.length} prendas. No cierres la app…`);
+  await Promise.all([1, 2].map(async () => {
+    while (q.length && !err) { const it = q.shift(); try { const r = await applyAuto(it); if (r.error) throw r.error; toast(`Listas ${++done} de ${items.length}`); } catch (e) { last = e; if (/clave|saldo|conect|conexión|límite|espacio/i.test(e.message)) err = e; } }
   }));
-  if (err) throw err;
+  if (err) throw err; // un fallo de cuenta o de red detiene el lote; uno suelto, no
+  if (last) throw new Error(`Listas ${done} de ${items.length}. Las demás conservan su foto y puedes reintentarlas`);
 }
 
 export function editItem(orig, isNew) {
   let d = { ...orig }, cutting = false;
   const inp = (k, o = {}) => h('input', { type: 'text', autocomplete: 'off', ...o, value: d[k] ?? '', oninput: (e) => { d[k] = o.type === 'number' ? (e.target.value === '' ? '' : Math.max(0, +e.target.value)) : e.target.value; } });
   const toggle = (k, v) => { d[k] = d[k].includes(v) ? d[k].filter((x) => x !== v) : [...d[k], v]; };
-  const setCut = async (c) => { const t = trim(c); d.img = await toBlob(t); d.box = t.box || [0, 0, t.width, t.height]; d.colors = colorsOf(t); d.cut = true; };
+  const setCut = async (c) => { const t = trim(c); d.img = await toBlob(t); d.box = t.box || [0, 0, t.width, t.height]; d.colors = colorsOf(t); d.cut = true; if (d.kind !== 'render') { d.kind = 'cut'; d.cutImg = d.img; d.cutBox = d.box; } else d.render = d.img; };
+  const use = (kind) => { d.kind = kind; if (kind === 'render') { d.img = d.render; d.box = null; } else if (kind === 'cut') { d.img = d.cutImg; d.box = d.cutBox; } else { d.img = d.orig; d.box = null; } delete d.doubt; };
+  if (!d.kind) { d.kind = d.cut === false ? 'orig' : 'cut'; if (d.kind === 'cut') { d.cutImg = d.img; d.cutBox = d.box; } }
   sheet(isNew ? 'Nueva prenda' : 'Editar prenda', (close, redraw) => {
     const range = (k, names) => { const out = h('output', {}, names[d[k]]); return h('label', { class: 'field' }, h('span', {}, k === 'warmth' ? 'Abrigo' : 'Formalidad', out), h('input', { type: 'range', min: 1, max: 5, step: 1, value: d[k], oninput: (e) => { d[k] = +e.target.value; out.textContent = names[d[k]]; } })); };
     const tol = h('input', { type: 'range', min: 4, max: 34, step: 2, value: d.tol || 14, 'aria-label': 'Fuerza del recorte', onchange: guard(async (e) => {
@@ -65,12 +98,20 @@ export function editItem(orig, isNew) {
     }) });
     return [
       h('div', { class: 'preview' }, img(d.img, 'Vista previa')),
-      h('div', { class: 'row wrap' }, btn(cutting ? 'Cerrar recorte' : 'Ajustar recorte', () => { cutting = !cutting; redraw(); }), hasClaude() && btn('Completar con IA', async () => { const t = await tagItem(d); Object.assign(d, t, { washEvery: defaults(t.cat).washEvery }); redraw(); }, '', 'spark')),
+      d.doubt && h('p', { class: 'note' }, 'Claude vio diferencias entre el render y tu foto. Compáralos antes de elegirlo.'),
+      (d.render || (d.cutImg && d.cutImg.size !== d.orig.size)) && chips({ ...(d.render ? { render: 'Render' } : {}), ...(d.cutImg ? { cut: 'Recorte' } : {}), orig: 'Foto' }, d.kind, (k) => { use(k); redraw(); }, { label: 'Imagen de la prenda' }),
+      h('div', { class: 'row wrap' }, canAuto() && btn(!hasFal() ? 'Completar con IA' : d.render ? 'Repetir render' : 'Crear render con IA', async () => {
+        toast('Trabajando en la prenda, tarda menos de un minuto…');
+        const { out, error } = await autoGarment(d, (t) => toast(t + '…')), keep = d.name.trim() && !d.review; // no pisa una ficha ya escrita
+        const pic = ['render', 'cutImg', 'cutBox', 'img', 'box', 'kind', 'doubt', 'look'];
+        if (out.kind === 'render') delete d.doubt;
+        Object.assign(d, keep ? Object.fromEntries(Object.entries(out).filter(([k]) => pic.includes(k))) : { ...out, ...(out.cat ? { washEvery: defaults(out.cat).washEvery } : {}) });
+        redraw(); if (error) throw error; toast(out.doubt ? 'El render no salió fiel. Puedes compararlo' : 'Listo');
+      }, d.render ? '' : 'primary', 'spark'), btn(cutting ? 'Cerrar ajustes' : 'Ajustar imagen', () => { cutting = !cutting; redraw(); })),
       cutting && h('div', { class: 'panel' },
-        d.orig !== d.img && field('Fuerza del recorte', tol),
-        h('div', { class: 'row wrap' }, btn('Retocar a mano', () => retouch(d, async (c) => { await setCut(c); redraw(); })),
-          btn('Foto original', () => { d.img = d.orig; d.box = null; d.cut = false; redraw(); }),
-          hasFal() && btn('Recorte HD', async () => { await setCut(await resize(await cutoutHD(d.orig), 900)); redraw(); }, '', 'spark'))),
+        d.kind === 'cut' && field('Fuerza del recorte', tol),
+        h('div', { class: 'row wrap' }, btn('Retocar a mano', () => retouch(d, async (c) => { await setCut(c); redraw(); }), 'grow'),
+          hasFal() && btn('Recorte HD', async () => { d.kind = 'cut'; await setCut(await resize(await cutoutHD(d.orig), 900)); redraw(); }, '', 'spark'))),
       field('Nombre', inp('name', { placeholder: 'Camisa de lino celeste' })),
       h('h3', {}, 'Tipo'), chips(CATS, d.cat, (k) => { const df = defaults(k); d.cat = k; if (isNew || d.review) Object.assign(d, df); redraw(); }),
       h('h3', {}, 'Colores ', h('small', {}, 'el primero es el principal')),
@@ -87,17 +128,16 @@ export function editItem(orig, isNew) {
         field('Notas', h('textarea', { rows: 3, value: d.notes || '', oninput: (e) => { d.notes = e.target.value; } })),
         h('div', { class: 'row wrap' }, btn(d.back ? 'Cambiar foto de la espalda' : 'Añadir foto de la espalda', async () => { const [f] = await pickFiles(); if (f) { d.back = (await process(f)).img; redraw(); } }), d.back && img(d.back, 'Espalda', 'backthumb'))),
       h('div', { class: 'dock' }, btn('Guardar prenda', async () => {
-        d.name = d.name.trim() || `${CATS[d.cat]} (${d.colors[0]})`; delete d.review;
+        d.name = d.name.trim() || `${CATS[d.cat]} (${d.colors[0]})`; delete d.review; delete d.todo; delete d.doubt;
         await put('items', d); close(); toast('Prenda guardada');
         const next = S.items.find((i) => i.review); if (next && !isNew && orig.review) editItem(next);
       }, 'primary')),
     ];
   });
-  if (isNew && hasClaude() && S.kv.autoTag !== false) toast('Toca «Completar con IA» para rellenar la ficha');
 }
 
 async function retouch(d, done) {
-  const o = await load(d.orig), w = o.naturalWidth, H = o.naturalHeight, cur = await load(d.img);
+  const o = await load(d.kind === 'render' ? d.render : d.orig), w = o.naturalWidth, H = o.naturalHeight, cur = await load(d.img);
   const c = canvas(w, H), x = c.getContext('2d'), b = d.box || [0, 0, w, H]; x.drawImage(cur, b[0], b[1], b[2], b[3]);
   c.className = 'retouch'; let erase = true, size = 34, undo = [];
   const at = (e) => { const r = c.getBoundingClientRect(); return [((e.clientX - r.left) * w) / r.width, ((e.clientY - r.top) * H) / r.height]; };
